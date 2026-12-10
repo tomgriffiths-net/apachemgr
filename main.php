@@ -1189,32 +1189,70 @@ class apachemgr{
             return false;
         }
 
-        // Extract next to the target so the final rename stays on one drive.
-        $stage = dirname($apacheDir) . '\\.apache-stage-' . getmypid();
-        files::deleteFolder($stage);
-
         $zip = new ZipArchive;
         if($zip->open($zipFile, ZipArchive::CHECKCONS) !== true){
             mklog(2, "Failed to open $zipFile");
             @unlink($zipFile);
             return false;
         }
-        $extracted = $zip->extractTo($stage);
+        if($zip->locateName('Apache24/bin/httpd.exe') === false && $zip->locateName('Apache24\\bin\\httpd.exe') === false){
+            $zip->close();
+            @unlink($zipFile);
+            mklog(2, "The downloaded zip has no Apache24\\bin\\httpd.exe");
+            return false;
+        }
+
+        // A folder left by an install that did not finish (it has no httpd.exe, checked above).
+        if(is_dir($apacheDir) && !files::deleteFolder($apacheDir)){
+            $zip->close();
+            @unlink($zipFile);
+            mklog(2, "Failed to remove the unfinished Apache install in $apacheDir");
+            return false;
+        }
+
+        // Extracted straight into place rather than into a folder that is then renamed: on Windows a rename is refused
+        // ("Access is denied") while antivirus is still scanning the new files, which it does as soon as they are written.
+        $extracted = true;
+        for($i = 0; $i < $zip->numFiles; $i++){
+            $name = str_replace('\\', '/', (string) $zip->getNameIndex($i));
+            if(!str_starts_with($name, 'Apache24/')){
+                continue;
+            }
+            $relative = trim(substr($name, strlen('Apache24/')), '/');
+            if($relative === '' || in_array('..', explode('/', $relative), true)){
+                continue;
+            }
+            $target = $apacheDir . '\\' . str_replace('/', '\\', $relative);
+
+            if(str_ends_with($name, '/')){
+                $extracted = files::ensureFolder($target) && $extracted;
+                continue;
+            }
+
+            $stream = $zip->getStream($zip->getNameIndex($i));
+            $out = files::ensureFolder(dirname($target)) ? @fopen($target, 'wb') : false;
+            if($stream === false || $out === false || stream_copy_to_stream($stream, $out) === false){
+                $extracted = false;
+            }
+            if(is_resource($stream)){
+                fclose($stream);
+            }
+            if(is_resource($out)){
+                fclose($out);
+            }
+            if(!$extracted){
+                mklog(2, "Failed to extract $name to $target");
+                break;
+            }
+        }
         $zip->close();
         @unlink($zipFile);
 
-        if(!$extracted || !is_file($stage . '\\Apache24\\bin\\httpd.exe')){
-            files::deleteFolder($stage);
-            mklog(2, "Failed to extract Apache, or the zip has no Apache24\\bin\\httpd.exe");
+        if(!$extracted || !is_file($apacheDir . '\\bin\\httpd.exe')){
+            files::deleteFolder($apacheDir);
+            mklog(2, "Failed to extract Apache into $apacheDir");
             return false;
         }
-
-        if(!rename($stage . '\\Apache24', $apacheDir)){
-            files::deleteFolder($stage);
-            mklog(2, "Failed to move Apache into $apacheDir");
-            return false;
-        }
-        files::deleteFolder($stage);
 
         exec(cmd::arg($apacheDir . '\\bin\\httpd.exe') . ' -v 2>&1', $output, $code);
         if($code !== 0){
