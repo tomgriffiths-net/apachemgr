@@ -10,22 +10,33 @@
  *
  * A server's PID file is in its root, so stop(), reload() and isRunning() also work for a server
  * started by a different PHP-CLI process.
+ *
+ * On Linux PHP runs either inside Apache (mod_php, Debian/Ubuntu's libapache2-mod-php) or, where there is no mod_php
+ * (Fedora dropped it), in a php-fpm that apachemgr starts, reloads and stops together with each server. Apache hands
+ * .php requests to it over a socket in the server's root folder.
  */
 class apachemgr{
     private static $procs = [];
+    private static $fpmProcs = [];
     private static $apacheBin = null;
+    private static $phpFpmBin = false;
 
     public static function init():void{
         settings::set("shutup", false, false);
+        // Linux: "auto" uses mod_php where it is installed and php-fpm otherwise, "module" or "fpm" to choose. A server's phpMode setting overrides it.
+        settings::set("linuxPhpMode", "auto", false);
 
         self::migrateOldServers();
 
         self::$apacheBin = self::findApache();
-        if(!is_string(self::$apacheBin) && !settings::read("shutup") && sysenv::terminalInfo()['tty']){
-            echo "Failed to locate an existing Apache 2.4 install, would you like to install Apache now?\n";
+        // On Linux Apache also needs a way to run PHP, mod_php or php-fpm, which can be missing when Apache was installed some other way.
+        $noPhp = is_string(self::$apacheBin) && PHP_OS_FAMILY !== 'Windows' && self::linuxPhp([]) === null;
+        if((!is_string(self::$apacheBin) || $noPhp) && !settings::read("shutup") && sysenv::terminalInfo()['tty']){
+            echo ($noPhp ? "Apache 2.4 is installed but there is no PHP for it (" . (linuxcmd::packageManager() === 'dnf' ? 'php-fpm' : 'libapache2-mod-php' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION) . "), would you like to install it now?\n" : "Failed to locate an existing Apache 2.4 install, would you like to install Apache now?\n");
             if(user_input::yesNo()){
                 if(self::installApache()){
                     self::$apacheBin = self::findApache();
+                    self::$phpFpmBin = false;
                 }
                 else{
                     echo "Failed to install Apache 2.4\n";
@@ -160,6 +171,19 @@ class apachemgr{
             return false;
         }
 
+        // If Apache's main process was killed, its workers can stay behind and keep the port.
+        $leftover = self::leftoverWorkers($info);
+        if($leftover !== []){
+            mklog(2, 'Stopping ' . count($leftover) . ' process(es) left behind by apache server ' . $serverNumber . ' (pid ' . implode(', ', $leftover) . ')');
+            foreach($leftover as $pid){
+                self::signal($pid, defined('SIGKILL') ? SIGKILL : 9);
+            }
+            $deadline = microtime(true) + 3;
+            while(microtime(true) < $deadline && self::portInUse($info)){
+                usleep(100000);
+            }
+        }
+
         if(self::portInUse($info)){
             mklog(2, 'Cannot start server ' . $serverNumber . ' as port ' . $info['port'] . ' is already in use');
             return false;
@@ -187,6 +211,12 @@ class apachemgr{
             return false;
         }
 
+        // With php-fpm, PHP has to be there before Apache takes requests.
+        $fpm = self::usesFpm($info);
+        if($fpm && !self::startFpm($serverNumber, $info)){
+            return false;
+        }
+
         if(PHP_OS_FAMILY !== 'Windows'){
             // NO_DETACH rather than FOREGROUND: both keep Apache as the process started here, but with FOREGROUND it stays in
             // PHP-CLI's process group, and Apache signals its whole group when it stops, which would stop PHP-CLI too.
@@ -202,6 +232,9 @@ class apachemgr{
         ], $pipes, $info['root']);
         if(!is_resource($proc)){
             mklog(2, 'Failed to start apache process for server ' . $serverNumber);
+            if($fpm){
+                self::stopFpm($serverNumber, $info, false);
+            }
             return false;
         }
         self::$procs[$serverNumber] = $proc;
@@ -213,6 +246,9 @@ class apachemgr{
             if(!$status['running']){
                 self::forget($serverNumber);
                 mklog(2, 'Apache server ' . $serverNumber . ' exited while starting with code ' . $status['exitcode'] . ', see ' . $console . ' and the error.log next to it');
+                if($fpm){
+                    self::stopFpm($serverNumber, $info, false);
+                }
                 return false;
             }
             if(self::portOpen($info)){
@@ -252,6 +288,10 @@ class apachemgr{
 
         $pid = self::pid($serverNumber);
         if($pid === null){
+            // A php-fpm left running after its Apache stopped some other way.
+            if(self::fpmPid($serverNumber, $info) !== null){
+                self::stopFpm($serverNumber, $info, $graceful);
+            }
             mklog(2, 'Apache server ' . $serverNumber . ' is not running');
             return false;
         }
@@ -266,14 +306,7 @@ class apachemgr{
         }
         else{
             // SIGWINCH is Apache's graceful stop, SIGTERM stops straight away.
-            $signal = $graceful ? (defined('SIGWINCH') ? SIGWINCH : 28) : (defined('SIGTERM') ? SIGTERM : 15);
-            if(function_exists('posix_kill')){
-                $sent = posix_kill($pid, $signal);
-            }
-            else{
-                exec('kill -' . $signal . ' ' . $pid . ' 2>/dev/null', $output, $code);
-                $sent = $code === 0;
-            }
+            $sent = self::signal($pid, $graceful ? (defined('SIGWINCH') ? SIGWINCH : 28) : (defined('SIGTERM') ? SIGTERM : 15));
             if(!$sent){
                 mklog(2, 'Failed to signal apache server ' . $serverNumber);
             }
@@ -301,6 +334,11 @@ class apachemgr{
         if(isset(self::$procs[$serverNumber])){
             $exit = proc_close(self::$procs[$serverNumber]);
             unset(self::$procs[$serverNumber]);
+        }
+
+        // Its php-fpm after Apache, so requests being finished can still run PHP.
+        if(self::fpmPid($serverNumber, $info) !== null){
+            self::stopFpm($serverNumber, $info, $graceful);
         }
 
         mklog(1, 'Stopped apache server ' . $serverNumber);
@@ -359,6 +397,16 @@ class apachemgr{
             return false;
         }
 
+        if(self::usesFpm($info)){
+            if(!self::reloadFpm($serverNumber, $info)){
+                return false;
+            }
+        }
+        elseif(self::fpmPid($serverNumber, $info) !== null){
+            // Changed from php-fpm to mod_php.
+            self::stopFpm($serverNumber, $info, true);
+        }
+
         if(PHP_OS_FAMILY === 'Windows'){
             if(!self::windowsSignal(self::pid($serverNumber) ?? 0, 'restart')){
                 mklog(2, 'Failed to send the restart signal to apache server ' . $serverNumber);
@@ -398,6 +446,17 @@ class apachemgr{
         if($result === null || $result[0] !== 0){
             mklog(2, 'Apache server ' . $serverNumber . ' config test failed: ' . ($result[1] ?? 'could not run apache'));
             return false;
+        }
+        if(self::usesFpm($info)){
+            $fpmArgs = self::fpmArgs($info);
+            if($fpmArgs === null){
+                return false;
+            }
+            $fpmTest = self::runApache($fpmArgs, ['-t']);
+            if($fpmTest === null || $fpmTest[0] !== 0){
+                mklog(2, 'php-fpm config test for apache server ' . $serverNumber . ' failed: ' . ($fpmTest[1] ?? 'could not run php-fpm'));
+                return false;
+            }
         }
         return true;
     }
@@ -540,10 +599,11 @@ class apachemgr{
     }
     /**
      * Sets the PHP install a server's Apache loads PHP from, on Windows it must be a thread safe build.
-     * By default the PHP running PHP-CLI is used on Windows, and the libapache2-mod-php module matching it on Linux.
+     * By default the PHP running PHP-CLI is used on Windows, and on Linux the libapache2-mod-php module matching it,
+     * or php-fpm where there is no mod_php (Fedora).
      *
      * @param string|integer $identifier Either the id of the server (integer) or a string to a custom conf file.
-     * @param string $phpDir The PHP folder on Windows (with php8apache2_4.dll in it), or the libphp*.so file on Linux.
+     * @param string $phpDir The PHP folder on Windows (with php8apache2_4.dll in it), on Linux the libphp*.so file, or a php-fpm binary to use php-fpm.
      * @return boolean Indicates success.
      */
     public static function setServerPhpRoot(string|int $identifier, string $phpDir):bool{
@@ -557,7 +617,19 @@ class apachemgr{
         if($info === null){
             return false;
         }
-        $info['defines'][PHP_OS_FAMILY === 'Windows' ? 'PHP_DIR' : 'PHP_MODULE'] = $phpDir;
+        if(PHP_OS_FAMILY === 'Windows'){
+            $info['defines']['PHP_DIR'] = $phpDir;
+        }
+        elseif(str_starts_with(basename($phpDir), 'php-fpm')){
+            $info['phpMode'] = 'fpm';
+            $info['phpFpm'] = $phpDir;
+            unset($info['defines']['PHP_MODULE']);
+        }
+        else{
+            $info['phpMode'] = 'module';
+            $info['defines']['PHP_MODULE'] = $phpDir;
+            unset($info['phpFpm']);
+        }
         return self::saveServerInfo($identifier, $info);
     }
     /**
@@ -778,7 +850,8 @@ class apachemgr{
     }
     /**
      * Installs Apache 2.4 (and on Linux the PHP module for it).
-     * On Windows it is the latest Apache Lounge build in %LOCALAPPDATA%\Programs\Apache24, on Debian/Ubuntu it is apt's apache2.
+     * On Windows it is the latest Apache Lounge build in %LOCALAPPDATA%\Programs\Apache24, on Debian/Ubuntu it is apt's apache2
+     * with mod_php, and on Fedora dnf's httpd with php-fpm.
      *
      * @return boolean Indicates success.
      */
@@ -786,11 +859,15 @@ class apachemgr{
         if(PHP_OS_FAMILY === 'Windows'){
             return self::windowsInstallApache();
         }
-        if(sysenv::matches(["debian","ubuntu"])){
+        $manager = linuxcmd::packageManager();
+        if($manager === 'apt'){
             return self::ubuntuInstallApache();
         }
+        if($manager === 'dnf'){
+            return self::fedoraInstallApache();
+        }
 
-        mklog(2, "Installing Apache is only supported on Windows and Debian/Ubuntu, install Apache 2.4 and set the apacheBinary setting");
+        mklog(2, "Installing Apache is only supported on Windows, Debian/Ubuntu and Fedora, install Apache 2.4 with mod_php or php-fpm and set the apacheBinary setting");
         return false;
     }
 
@@ -923,6 +1000,14 @@ class apachemgr{
             return null;
         }
 
+        // Apache checks these exist while reading the config, so test() and reload() need them too, not only start().
+        foreach(PHP_OS_FAMILY === 'Windows' ? ['logs'] : ['logs', 'run'] as $folder){
+            if(!files::ensureFolder($info['root'] . DIRECTORY_SEPARATOR . $folder)){
+                mklog(2, 'Failed to create the ' . $folder . ' folder for apache server ' . $info['id']);
+                return null;
+            }
+        }
+
         $defines = [
             'SITE_PORT' => (string) $info['port'],
             'SITE_LISTEN' => self::listenValue($info),
@@ -944,17 +1029,29 @@ class apachemgr{
             $defines['PHP_INI_DIR'] = self::fwd($ownPhpIni ? $info['root'] : (is_string($phpIni) ? dirname($phpIni) : dirname(PHP_BINARY)));
         }
         else{
-            if(!isset($info['defines']['PHP_MODULE'])){
-                $module = self::findPhpModule();
-                if($module === null){
-                    mklog(2, 'No PHP module for Apache found, install libapache2-mod-php' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION);
-                    return null;
-                }
-                $defines['PHP_MODULE'] = $module;
+            $modulesDir = self::modulesDir($apache);
+            if($modulesDir !== null){
+                $defines['MODULES_DIR'] = $modulesDir;
             }
-            // Otherwise the system's apache2 php.ini (/etc/php/X.Y/apache2/php.ini), which loads extensions from conf.d.
-            if($ownPhpIni){
-                $defines['PHP_INI_DIR'] = self::fwd($info['root']);
+            [$defines['APACHE_USER'], $defines['APACHE_GROUP']] = self::apacheUser();
+
+            $php = self::linuxPhp($info);
+            if($php === null){
+                mklog(2, 'No PHP for Apache found, install ' . (linuxcmd::packageManager() === 'dnf' ? 'php-fpm' : 'libapache2-mod-php' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . ' or php-fpm'));
+                return null;
+            }
+            if($php['mode'] === 'module'){
+                if(!isset($info['defines']['PHP_MODULE'])){
+                    $defines['PHP_MODULE'] = $php['path'];
+                }
+                // Otherwise the system's apache2 php.ini (/etc/php/X.Y/apache2/php.ini), which loads extensions from conf.d.
+                if($ownPhpIni){
+                    $defines['PHP_INI_DIR'] = self::fwd($info['root']);
+                }
+            }
+            else{
+                // php-fpm gets the php.ini, see fpmArgs().
+                $defines['PHP_FPM_HANDLER'] = 'proxy:unix:' . self::fpmSocket($info) . '|fcgi://localhost';
             }
         }
 
@@ -1077,6 +1174,379 @@ class apachemgr{
         // The state is the first field after the name, Z is a zombie and X is dead.
         return $close === false || !in_array(substr($stat, $close + 2, 1), ['Z', 'X'], true);
     }
+    /**
+     * Linux: Apache processes of a server whose main process is gone, found by the SITE_ROOT on their command line.
+     */
+    private static function leftoverWorkers(array $info):array{
+        if(PHP_OS_FAMILY === 'Windows' || !is_dir('/proc')){
+            return [];
+        }
+        $needle = "-C\0Define SITE_ROOT \"" . self::fwd($info['root']) . "\"\0";
+        $pids = [];
+        foreach(glob('/proc/[0-9]*', GLOB_ONLYDIR) ?: [] as $dir){
+            $pid = (int) basename($dir);
+            if($pid === getmypid()){
+                continue;
+            }
+            $cmdline = @file_get_contents($dir . '/cmdline');
+            if(is_string($cmdline) && str_contains($cmdline, $needle) && self::processAlive($pid)){
+                $name = sysenv::processName($pid);
+                if($name !== null && preg_match('/^(httpd|apache2?)$/', $name) === 1){
+                    $pids[] = $pid;
+                }
+            }
+        }
+        return $pids;
+    }
+    private static function signal(int $pid, int $signal):bool{
+        if(function_exists('posix_kill')){
+            return posix_kill($pid, $signal);
+        }
+        exec('kill -' . $signal . ' ' . $pid . ' 2>/dev/null', $output, $code);
+        return $code === 0;
+    }
+
+    //php-fpm (Linux)
+    /**
+     * How a server runs PHP on Linux: ['mode' => 'module', 'path' => libphp*.so] or ['mode' => 'fpm', 'path' => php-fpm binary],
+     * or null if neither is installed. The server's phpMode ("module" or "fpm") or the linuxPhpMode setting can choose,
+     * by default ("auto") mod_php is used where it is installed and php-fpm otherwise.
+     */
+    private static function linuxPhp(array $info):?array{
+        $mode = $info['phpMode'] ?? null;
+        if(!in_array($mode, ['module', 'fpm'], true)){
+            $mode = isset($info['defines']['PHP_MODULE']) ? 'module' : settings::read('linuxPhpMode');
+        }
+
+        if($mode !== 'fpm'){
+            $module = $info['defines']['PHP_MODULE'] ?? self::findPhpModule();
+            if(is_string($module)){
+                return ['mode' => 'module', 'path' => $module];
+            }
+            if($mode === 'module'){
+                return null;
+            }
+        }
+
+        $fpm = $info['phpFpm'] ?? self::findPhpFpm();
+        return is_string($fpm) ? ['mode' => 'fpm', 'path' => $fpm] : null;
+    }
+    private static function usesFpm(array $info):bool{
+        return PHP_OS_FAMILY !== 'Windows' && (self::linuxPhp($info)['mode'] ?? null) === 'fpm';
+    }
+    /**
+     * The php-fpm for the same PHP version as PHP-CLI, else the newest one there is.
+     */
+    private static function findPhpFpm():?string{
+        if(self::$phpFpmBin !== false){
+            return self::$phpFpmBin;
+        }
+        $version = PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION;
+
+        $candidates = [];
+        $setting = settings::read('phpFpmBinary');
+        if(is_string($setting) && $setting !== ''){
+            $candidates[] = $setting;
+        }
+        foreach(['php-fpm' . $version, 'php-fpm'] as $name){
+            $candidates[] = '/usr/sbin/' . $name;
+            $found = cmd::which($name);
+            if(is_string($found)){
+                $candidates[] = $found;
+            }
+        }
+        $others = glob('/usr/sbin/php-fpm*') ?: [];
+        rsort($others, SORT_NATURAL);
+        $candidates = array_merge($candidates, $others);
+
+        $fallback = null;
+        foreach(array_unique($candidates) as $path){
+            if(!is_file($path) || !is_executable($path)){
+                continue;
+            }
+            $output = [];
+            exec(cmd::arg($path) . ' -v 2>&1', $output, $code);
+            $text = implode("\n", $output);
+            if($code !== 0 || !str_contains($text, '(fpm-fcgi)') || !preg_match('/^PHP (\d+\.\d+)/', $text, $m)){
+                continue;
+            }
+            if($m[1] === $version){
+                return self::$phpFpmBin = $path;
+            }
+            $fallback ??= [$path, $m[1]];
+        }
+
+        if($fallback !== null){
+            mklog(2, 'Using ' . $fallback[0] . ' (PHP ' . $fallback[1] . ') as there is no php-fpm for PHP ' . $version . ', the website will run on a different PHP to PHP-CLI');
+            return self::$phpFpmBin = $fallback[0];
+        }
+        return self::$phpFpmBin = null;
+    }
+    /**
+     * The socket Apache reaches the server's php-fpm on. A socket path can only be about 100 characters long,
+     * so a server with a longer root folder gets one in the temporary folder, named after its root.
+     */
+    private static function fpmSocket(array $info):string{
+        $socket = self::fwd($info['root']) . '/run/php-fpm.sock';
+        if(strlen($socket) > 100){
+            $socket = rtrim(sys_get_temp_dir(), '/') . '/apachemgr-' . substr(md5($info['root']), 0, 12) . '.sock';
+        }
+        return $socket;
+    }
+    private static function fpmPidFile(array $info):string{
+        return $info['root'] . DIRECTORY_SEPARATOR . 'run' . DIRECTORY_SEPARATOR . 'php-fpm.pid';
+    }
+    /**
+     * Writes php-fpm.conf to the server's root and gives the php-fpm command for it.
+     * The server's fpmPool setting can add or change pool settings, e.g. ['pm.max_children' => 40].
+     */
+    private static function fpmArgs(array $info):?array{
+        $php = self::linuxPhp($info);
+        if(($php['mode'] ?? null) !== 'fpm'){
+            mklog(2, 'No php-fpm found for apache server ' . $info['id'] . ', install php-fpm');
+            return null;
+        }
+
+        $root = self::fwd($info['root']);
+        $global = [
+            'pid' => $root . '/run/php-fpm.pid',
+            'error_log' => $root . '/logs/php-fpm.log',
+            'daemonize' => 'no',
+        ];
+        $pool = [
+            'listen' => self::fpmSocket($info),
+            'listen.mode' => '0660',
+            'pm' => 'dynamic',
+            'pm.max_children' => '20',
+            'pm.start_servers' => '2',
+            'pm.min_spare_servers' => '1',
+            'pm.max_spare_servers' => '5',
+            // Like mod_php, PHP sees the environment PHP-CLI started it with.
+            'clear_env' => 'no',
+            'catch_workers_output' => 'yes',
+        ];
+        if(self::isRoot()){
+            // As root php-fpm needs a user to run PHP as, the same one as Apache's workers, which also have to be able to use the socket.
+            [$user, $group] = self::apacheUser();
+            $pool += ['user' => $user, 'group' => $group, 'listen.owner' => $user, 'listen.group' => $group];
+        }
+        foreach(($info['fpmPool'] ?? []) as $name => $value){
+            if(!is_string($name) || !preg_match('/^[a-z_][a-z0-9_.\[\]]*$/i', $name) || !is_scalar($value)){
+                mklog(2, 'Invalid fpmPool setting ' . $name . ' for apache server ' . $info['id']);
+                return null;
+            }
+            $pool[$name] = is_bool($value) ? ($value ? 'yes' : 'no') : (string) $value;
+        }
+
+        // Plain values as they are (php-fpm doesn't take a quoted yes or no), anything else such as a path with a space in quotes.
+        $line = static fn(string $name, string $value):string => $name . ' = ' . (preg_match('#^[A-Za-z0-9_.:/-]+$#', $value) ? $value : '"' . $value . '"') . "\n";
+        $file = "; Written by apachemgr from the servers/" . $info['id'] . " setting before every start and reload, changes here are overwritten, use the server's fpmPool setting.\n[global]\n";
+        foreach($global as $name => $value){
+            $file .= $line($name, $value);
+        }
+        $file .= "\n[www]\n";
+        foreach($pool as $name => $value){
+            if(preg_match('/["\r\n]/', $value)){
+                mklog(2, 'The fpmPool setting ' . $name . ' for apache server ' . $info['id'] . ' cannot contain a double quote or new line');
+                return null;
+            }
+            $file .= $line($name, $value);
+        }
+        $conf = $info['root'] . DIRECTORY_SEPARATOR . 'php-fpm.conf';
+        if(file_put_contents($conf, $file) === false){
+            mklog(2, 'Failed to write php-fpm.conf for apache server ' . $info['id']);
+            return null;
+        }
+
+        $args = [$php['path'], '--fpm-config', $conf];
+        // A php.ini in the server's root is used for just that server, otherwise php-fpm's own (on Fedora the same as PHP-CLI's).
+        if(is_file($info['root'] . DIRECTORY_SEPARATOR . 'php.ini')){
+            $args[] = '-c';
+            $args[] = $info['root'] . DIRECTORY_SEPARATOR . 'php.ini';
+        }
+        return $args;
+    }
+    /**
+     * The process id of a server's php-fpm main process, or null if it is not running.
+     */
+    private static function fpmPid(int $serverNumber, array $info):?int{
+        if(isset(self::$fpmProcs[$serverNumber])){
+            $status = proc_get_status(self::$fpmProcs[$serverNumber]);
+            if($status['running']){
+                return $status['pid'];
+            }
+            proc_close(self::$fpmProcs[$serverNumber]);
+            unset(self::$fpmProcs[$serverNumber]);
+            return null;
+        }
+        if(PHP_OS_FAMILY === 'Windows'){
+            return null;
+        }
+
+        $pidFile = self::fpmPidFile($info);
+        clearstatcache(true, $pidFile);
+        $pid = is_file($pidFile) ? (int) trim((string) @file_get_contents($pidFile)) : 0;
+        if($pid < 1){
+            return null;
+        }
+        $name = sysenv::processName($pid);
+        return ($name !== null && str_starts_with($name, 'php-fpm') && self::processAlive($pid)) ? $pid : null;
+    }
+    private static function fpmRunning(int $serverNumber, int $pid):bool{
+        if(isset(self::$fpmProcs[$serverNumber])){
+            return proc_get_status(self::$fpmProcs[$serverNumber])['running'];
+        }
+        return self::processAlive($pid);
+    }
+    /**
+     * Starts a server's php-fpm and waits until its socket takes connections. One left running is stopped first, so it uses the current settings.
+     */
+    private static function startFpm(int $serverNumber, array $info):bool{
+        if(self::fpmPid($serverNumber, $info) !== null){
+            self::stopFpm($serverNumber, $info, false);
+        }
+
+        $args = self::fpmArgs($info);
+        if($args === null){
+            return false;
+        }
+        $test = self::runApache($args, ['-t']);
+        if($test === null || $test[0] !== 0){
+            mklog(2, 'php-fpm config test for apache server ' . $serverNumber . ' failed: ' . ($test[1] ?? 'could not run php-fpm'));
+            return false;
+        }
+
+        $socket = self::fpmSocket($info);
+        if(file_exists($socket)){
+            @unlink($socket);
+        }
+
+        $console = $info['root'] . DIRECTORY_SEPARATOR . 'logs' . DIRECTORY_SEPARATOR . 'php-fpm-console.log';
+        $proc = @proc_open([...$args, '--nodaemonize'], [
+            0 => ['file', self::nullDevice(), 'r'],
+            1 => ['file', $console, 'a'],
+            2 => ['file', $console, 'a'],
+        ], $pipes, $info['root']);
+        if(!is_resource($proc)){
+            mklog(2, 'Failed to start php-fpm for apache server ' . $serverNumber);
+            return false;
+        }
+        self::$fpmProcs[$serverNumber] = $proc;
+
+        $deadline = microtime(true) + (int) ($info['timeout'] ?? 10);
+        while(microtime(true) < $deadline){
+            $status = proc_get_status($proc);
+            if(!$status['running']){
+                proc_close($proc);
+                unset(self::$fpmProcs[$serverNumber]);
+                mklog(2, 'php-fpm for apache server ' . $serverNumber . ' exited while starting with code ' . $status['exitcode'] . ', see ' . $console . ' and php-fpm.log next to it');
+                return false;
+            }
+            $connection = @fsockopen('unix://' . $socket, -1, $errno, $errstr, 0.2);
+            if($connection){
+                fclose($connection);
+                mklog(1, 'Started php-fpm for apache server ' . $serverNumber . ' (pid ' . $status['pid'] . ')');
+                return true;
+            }
+            usleep(100000);
+        }
+
+        mklog(2, 'php-fpm for apache server ' . $serverNumber . ' did not open its socket ' . $socket . ' in time, stopping it');
+        self::stopFpm($serverNumber, $info, false);
+        return false;
+    }
+    /**
+     * Stops a server's php-fpm, SIGQUIT lets requests finish, SIGTERM stops straight away. It is killed if it hasn't stopped by the server's timeout.
+     */
+    private static function stopFpm(int $serverNumber, array $info, bool $graceful):void{
+        $pid = self::fpmPid($serverNumber, $info);
+        if($pid !== null){
+            $sent = self::signal($pid, $graceful ? (defined('SIGQUIT') ? SIGQUIT : 3) : (defined('SIGTERM') ? SIGTERM : 15));
+            $deadline = microtime(true) + ($sent ? (int) ($info['timeout'] ?? 15) : 0);
+            while(microtime(true) < $deadline && self::fpmRunning($serverNumber, $pid)){
+                usleep(100000);
+            }
+            if(self::fpmRunning($serverNumber, $pid)){
+                mklog(2, 'Killing php-fpm for apache server ' . $serverNumber . ' as it has not stopped');
+                sysenv::killProcess($pid, true);
+                usleep(300000);
+            }
+        }
+        if(isset(self::$fpmProcs[$serverNumber])){
+            proc_close(self::$fpmProcs[$serverNumber]);
+            unset(self::$fpmProcs[$serverNumber]);
+        }
+        $socket = self::fpmSocket($info);
+        if(file_exists($socket)){
+            @unlink($socket);
+        }
+    }
+    /**
+     * Makes a server's php-fpm read its settings and php.ini again (SIGUSR2), finishing the requests it is handling first.
+     * The config is tested first, and a php-fpm that isn't running is started.
+     */
+    private static function reloadFpm(int $serverNumber, array $info):bool{
+        $pid = self::fpmPid($serverNumber, $info);
+        if($pid === null){
+            return self::startFpm($serverNumber, $info);
+        }
+
+        $args = self::fpmArgs($info);
+        if($args === null){
+            return false;
+        }
+        $test = self::runApache($args, ['-t']);
+        if($test === null || $test[0] !== 0){
+            mklog(2, 'Not reloading apache server ' . $serverNumber . ', its php-fpm config test failed: ' . ($test[1] ?? 'could not run php-fpm'));
+            return false;
+        }
+        if(!self::signal($pid, defined('SIGUSR2') ? SIGUSR2 : 12)){
+            mklog(2, 'Failed to signal php-fpm for apache server ' . $serverNumber);
+            return false;
+        }
+        return true;
+    }
+    /**
+     * The user and group Apache's workers (and php-fpm's) run as when started as root: www-data on Debian/Ubuntu, apache on Fedora.
+     */
+    private static function apacheUser():array{
+        $names = static function(string $file):array{
+            $names = [];
+            foreach(@file($file, FILE_IGNORE_NEW_LINES) ?: [] as $line){
+                $names[explode(':', $line, 2)[0]] = true;
+            }
+            return $names;
+        };
+        $users = $names('/etc/passwd');
+        $groups = $names('/etc/group');
+        foreach(['www-data', 'apache', 'http'] as $name){
+            if(isset($users[$name])){
+                return [$name, isset($groups[$name]) ? $name : (isset($groups['nogroup']) ? 'nogroup' : 'nobody')];
+            }
+        }
+        return ['nobody', isset($groups['nogroup']) ? 'nogroup' : 'nobody'];
+    }
+    /**
+     * Apache's modules folder: /usr/lib/apache2/modules on Debian/Ubuntu, /usr/lib64/httpd/modules on Fedora.
+     */
+    private static function modulesDir(?string $apache = null):?string{
+        $candidates = [];
+        $setting = settings::read('apacheModulesDir');
+        if(is_string($setting) && $setting !== ''){
+            $candidates[] = $setting;
+        }
+        array_push($candidates, '/usr/lib/apache2/modules', '/usr/lib64/httpd/modules', '/usr/lib/httpd/modules');
+        if(is_string($apache)){
+            // Built from source: <prefix>/bin/httpd and <prefix>/modules.
+            $candidates[] = dirname($apache, 2) . '/modules';
+        }
+        foreach($candidates as $dir){
+            if(is_file($dir . '/mod_mpm_event.so') || is_file($dir . '/mod_mpm_prefork.so')){
+                return rtrim($dir, '/');
+            }
+        }
+        return null;
+    }
     private static function forget(int $serverNumber):void{
         if(isset(self::$procs[$serverNumber])){
             proc_close(self::$procs[$serverNumber]);
@@ -1111,10 +1581,14 @@ class apachemgr{
      * The libphp module matching the PHP running PHP-CLI, else the newest installed one.
      */
     private static function findPhpModule():?string{
-        $dir = '/usr/lib/apache2/modules';
+        $dir = self::modulesDir(self::$apacheBin) ?? '/usr/lib/apache2/modules';
         $exact = $dir . '/libphp' . PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . '.so';
         if(is_file($exact)){
             return $exact;
+        }
+        // Remi's repository on Fedora has a libphp.so for the PHP it installs, which is then PHP-CLI's PHP too.
+        if(is_file($dir . '/libphp.so')){
+            return $dir . '/libphp.so';
         }
 
         $any = glob($dir . '/libphp*.so') ?: [];
@@ -1144,6 +1618,15 @@ class apachemgr{
             mklog(2, "Failed to stop and disable the system apache2 service, it may still be using port 80");
         }
 
+        return true;
+    }
+    private static function fedoraInstallApache():bool{
+        // Fedora has no mod_php since Fedora 33, php-fpm is for the same PHP as php-cli. Installing them doesn't start or enable their own services.
+        if(!linuxcmd::install(['dnf' => ['httpd', 'php-fpm']])){
+            mklog(2, "Failed to install httpd and php-fpm");
+            return false;
+        }
+        self::$phpFpmBin = false;
         return true;
     }
     private static function windowsInstallApache():bool{

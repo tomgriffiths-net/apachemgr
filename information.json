@@ -1,15 +1,16 @@
 {
     "id": "apachemgr",
-    "version": "1.8.0",
+    "version": "1.9.0",
     "author": "tom",
     "name": "Apache Manager",
     "dependencies": [],
-    "minCliVersion": "2.7.0",
+    "minCliVersion": "2.8.0",
     "minPhpVersion": "8.3.0",
     "operatingSystems": [
         "windows",
-        "ubuntu"
+        "ubuntu",
+        "fedora"
     ],
     "architectures": [],
-    "description": "Runs Apache servers as instances of one Apache install, on Windows and Linux"
+    "description": "Runs Apache servers as instances of one Apache install, on Windows and Linux. 1.8.0 adds Fedora: PHP runs in a php-fpm that apachemgr starts, reloads and stops with each server (Fedora has no mod_php), installs httpd and php-fpm with dnf, finds Apache's modules folder and user on each distribution, stops worker processes left behind by a crashed Apache before starting it again, and test() works on a server that hasn't been started yet"
 }
